@@ -1,0 +1,167 @@
+name: DevSecOps Pipeline
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------- Secrets scanning ----------------
+  secrets-scan:
+    name: Secrets Scanning (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # scan full git history, not just the latest commit
+      - name: Run Gitleaks
+        run: |
+          mkdir -p reports && chmod 777 reports
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
+            detect --source /repo --report-format json \
+            --report-path /repo/reports/gitleaks.json --exit-code 0
+          ls -la reports
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report-gitleaks
+          path: reports/gitleaks.json
+
+  # ---------------- SAST ----------------
+  sast:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Semgrep
+        run: |
+          mkdir -p reports && chmod 777 reports
+          docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep \
+            semgrep scan --metrics=off \
+              --config p/java --config p/owasp-top-ten --config p/secrets \
+              --json -o reports/semgrep.json || true
+          ls -la reports
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report-semgrep
+          path: reports/semgrep.json
+
+  # ---------------- Build, SBOM, SCA, DAST ----------------
+  build-sbom-sca-dast:
+    name: Build + SBOM + SCA + DAST
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Build application
+        run: ./mvnw -B -q -DskipTests package
+
+      - name: SBOM (CycloneDX from Maven dependencies)
+        run: |
+          mkdir -p reports && chmod 777 reports
+          ./mvnw -B -q org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom \
+            -DoutputFormat=json -DoutputName=bom
+          cp target/bom.json reports/sbom-cyclonedx.json
+
+      - name: Build Docker image
+        run: docker build -t petclinic:ci .
+
+      - name: SBOM (Syft from container image)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            anchore/syft:latest petclinic:ci -o cyclonedx-json > reports/sbom-image.json
+
+      - name: SCA (Grype on the SBOM)
+        run: |
+          docker run --rm -v "$PWD/reports:/w" anchore/grype:latest \
+            sbom:/w/sbom-cyclonedx.json -o json > reports/grype.json
+
+      - name: SCA (Trivy container image scan)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/reports:/w" \
+            aquasec/trivy:latest image --format json -o /w/trivy-image.json petclinic:ci
+
+      - name: Start application for DAST
+        run: |
+          docker run -d --name petclinic -p 8080:8080 petclinic:ci
+          for i in $(seq 1 60); do
+            curl -sf http://localhost:8080 >/dev/null && echo "App is up" && break
+            sleep 3
+          done
+
+      - name: DAST (OWASP ZAP full scan)
+        run: |
+          docker run --rm --network host -v "$PWD/reports:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable zap-full-scan.py \
+            -t http://localhost:8080 -m 3 -x zap-report.xml -J zap-report.json -I || true
+          ls -la reports
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report-build-sbom-sca-dast
+          path: reports/
+
+  # ---------------- Aggregate in DefectDojo ----------------
+  defectdojo:
+    name: Aggregate findings in DefectDojo
+    runs-on: ubuntu-latest
+    needs: [secrets-scan, sast, build-sbom-sca-dast]
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: reports
+          merge-multiple: true
+
+      - name: Start DefectDojo
+        run: |
+          git clone --depth 1 https://github.com/DefectDojo/django-DefectDojo.git /tmp/dd
+          cd /tmp/dd
+          docker compose pull -q
+          docker compose up -d --no-build
+          for i in $(seq 1 120); do
+            curl -sf http://localhost:8080/login >/dev/null && echo "DefectDojo is up" && break
+            sleep 5
+          done
+          for i in $(seq 1 60); do
+            PASS=$(docker compose logs initializer 2>/dev/null | grep -oP 'Admin password: \K\S+' | tail -1)
+            [ -n "$PASS" ] && break
+            sleep 5
+          done
+          echo "DD_PASS=$PASS" >> "$GITHUB_ENV"
+
+      - name: Import all reports into DefectDojo
+        run: bash devsecops/import_to_defectdojo.sh
+        env:
+          DD_URL: http://localhost:8080
+          DD_USER: admin
+          ENGAGEMENT: "CI run ${{ github.run_number }}"
+
+      - name: Take DefectDojo screenshots
+        run: |
+          pip install -q playwright
+          python -m playwright install --with-deps chromium
+          python devsecops/dd_screenshots.py
+        env:
+          DD_URL: http://localhost:8080
+          DD_USER: admin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: defectdojo-screenshots
+          path: screenshots/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: all-reports
+          path: reports/
