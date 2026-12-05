@@ -115,6 +115,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: [secrets-scan, sast, build-sbom-sca-dast]
     if: always()
+    permissions:
+      contents: write   # only this job may commit the evidence back
     steps:
       - uses: actions/checkout@v4
 
@@ -165,3 +167,17 @@ jobs:
         with:
           name: all-reports
           path: reports/
+
+      # Save the evidence (screenshots + raw reports) into the repo so it is
+      # part of the submission. Pushes made with GITHUB_TOKEN do not re-trigger
+      # the workflow, so this cannot loop.
+      - name: Commit screenshots and reports to the repo
+        run: |
+          rm -rf evidence && mkdir -p evidence
+          cp -r screenshots evidence/defectdojo-screenshots
+          cp -r reports evidence/reports
+          git config user.name "github-actions[bot]"
+          git config user.email "41898+github-actions[bot]@users.noreply.github.com"
+          git add evidence
+          git commit -m "Add DevSecOps evidence from run ${{ github.run_number }}" || echo "nothing to commit"
+          git push
