@@ -12,7 +12,6 @@ pages = {
     "02-products": "/product",
     "03-engagements": "/engagement",
     "04-all-findings": "/finding?page_size=100",
-    "05-tests-per-scanner": "/test",
 }
 
 with sync_playwright() as p:
@@ -28,4 +27,12 @@ with sync_playwright() as p:
         page.wait_for_load_state("networkidle")
         page.screenshot(path=f"screenshots/{name}.png", full_page=True)
         print("saved", name)
+
+    # Engagement detail page: one test per scanner, with finding counts
+    page.goto(url + "/engagement")
+    page.wait_for_load_state("networkidle")
+    page.get_by_role("link", name="CI run", exact=False).first.click()
+    page.wait_for_load_state("networkidle")
+    page.screenshot(path="screenshots/05-tests-per-scanner.png", full_page=True)
+    print("saved 05-tests-per-scanner", page.url)
     browser.close()
